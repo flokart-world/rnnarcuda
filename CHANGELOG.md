@@ -1,0 +1,36 @@
+# Changelog
+
+## v0.1.0
+
+Initial release. Safe Rust wrapper for cuDNN's fused RNN kernels.
+
+### Features
+
+- LSTM, GRU, and vanilla RNN (ReLU/tanh) via cuDNN's fused kernels
+- Safe forward and backward passes with compile-time buffer type safety
+  - Data buffers (`x`, `y`, `hx`, etc.) are `CudaSlice<T>` (f32/f64)
+  - Opaque buffers (weights, workspace, reserve) are `CudaSlice<u8>`
+- All buffer sizes validated before GPU execution — no silent out-of-bounds
+- `RNNRuntime` queries cuDNN for required buffer sizes at construction
+- Weight parameter introspection (`get_weight_offset`) for reading and
+  writing individual gate weights within the packed weight buffer
+- `LSTMConfig` with sensible defaults for common single-layer LSTM use
+- `AuxFlags` bitflags for cuDNN auxiliary configuration
+- `PADDED_IO_ENABLED` set by default, enabling all unpacked data layouts
+
+### Tested environment
+
+- cuDNN 9.20.0, CUDA 12.6, NVIDIA RTX 3050 (Ampere)
+
+### Supported data types and layouts
+
+- f32 and f64
+- Seq-major unpacked and batch-major unpacked data layouts
+- Standard RNN algorithm (`CUDNN_RNN_ALGO_STANDARD`)
+
+### Known limitations
+
+- cuDNN's legacy RNN API is used (graph API does not support RNN)
+- `CUDNN_WGRAD_MODE_SET` is not supported on cuDNN 9.20; weight
+  gradients are always accumulated (ADD mode) — zero the gradient
+  buffer before calling `launch_backward_weights()` for fresh gradients

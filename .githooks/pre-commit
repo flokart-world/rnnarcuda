@@ -1,0 +1,59 @@
+#!/bin/bash
+# Pre-commit hook to ensure code quality
+# To use: git config core.hooksPath .githooks
+
+echo "Running pre-commit checks..."
+
+if git diff --name-only | grep -q "\.rs$"; then
+    echo "Unstaged changes detected in Rust files."
+    echo "Please stage all Rust changes before committing."
+    exit 1
+fi
+
+if git ls-files --others --exclude-standard | grep -q "\.rs$"; then
+    echo "Untracked Rust files detected."
+    echo "Please stage or remove untracked Rust files before committing."
+    exit 1
+fi
+
+echo "Checking Rust formatting..."
+if ! cargo fmt --all -- --check; then
+    echo "Formatting errors found. Run 'cargo fmt --all' to fix."
+    exit 1
+fi
+
+echo "Running clippy..."
+if ! cargo clippy --all-targets -- -D warnings 2>/dev/null; then
+    echo "Clippy warnings found. Fix them before committing."
+    exit 1
+fi
+
+echo "Checking file formatting..."
+HAS_ERRORS=false
+
+for file in $(git diff --cached --name-only); do
+    if [ ! -f "$file" ]; then
+        continue
+    fi
+
+    case "$file" in
+        *.rs|*.toml|*.yml|*.md)
+            if git show ":$file" 2>/dev/null | grep -q " $"; then
+                echo "Trailing spaces in: $file"
+                HAS_ERRORS=true
+            fi
+
+            if [ -n "$(git show ":$file" 2>/dev/null | tail -c 1)" ]; then
+                echo "Missing final newline in: $file"
+                HAS_ERRORS=true
+            fi
+            ;;
+    esac
+done
+
+if [ "$HAS_ERRORS" = true ]; then
+    echo "Format errors found in staged files."
+    exit 1
+fi
+
+echo "All pre-commit checks passed!"
