@@ -1,5 +1,22 @@
 # Changelog
 
+## v0.2.0
+
+### Breaking changes
+
+- Buffer parameters (`RNNForwardParams`, `RNNBackwardDataParams`,
+  `RNNBackwardWeightsParams`, `WeightParamQuery`) now accept
+  `&dyn GpuBuffer<T>` / `&mut dyn GpuBufferMut<T>` instead of
+  `&CudaSlice<T>` / `&mut CudaSlice<T>`. `CudaSlice<T>` implements
+  both traits, so existing call sites compile without changes.
+
+### Features
+
+- `GpuBuffer<T>` and `GpuBufferMut<T>` traits for abstracting GPU
+  buffer access — enables non-cudarc memory sources (e.g., cubecl)
+- `BorrowedBuffer<T>` wraps a raw CUDA device pointer without
+  ownership or deallocation (`unsafe fn from_raw`)
+
 ## v0.1.0
 
 Initial release. Safe Rust wrapper for cuDNN's fused RNN kernels.

@@ -12,6 +12,123 @@ use std::sync::Arc;
 
 use super::sys;
 
+/// Opaque synchronization guard returned by [`GpuBuffer::device_ptr`].
+///
+/// Must be kept alive until the GPU operation using the pointer is
+/// scheduled. Dropping the guard signals that the access is complete.
+pub struct BufferGuard<'a>(
+    /// Held alive for synchronization; never read directly.
+    #[expect(dead_code)]
+    Option<Box<dyn Send + 'a>>,
+);
+
+/// Read-only access to a GPU buffer.
+///
+/// Implemented for [`CudaSlice<T>`] (safe) and [`BorrowedBuffer`]
+/// (unsafe construction from raw device pointer).
+pub trait GpuBuffer<T> {
+    /// Number of elements of `T`.
+    fn len(&self) -> usize;
+    /// Whether the buffer is empty.
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    /// Device pointer for read access.
+    ///
+    /// The returned [`BufferGuard`] must be held alive until the GPU
+    /// operation reading this pointer has been scheduled.
+    fn device_ptr<'a>(
+        &'a self,
+        stream: &'a CudaStream,
+    ) -> (*const c_void, BufferGuard<'a>);
+}
+
+/// Mutable access to a GPU buffer.
+pub trait GpuBufferMut<T>: GpuBuffer<T> {
+    /// Device pointer for write access.
+    ///
+    /// The returned [`BufferGuard`] must be held alive until the GPU
+    /// operation writing this pointer has been scheduled.
+    fn device_ptr_mut<'a>(
+        &'a mut self,
+        stream: &'a CudaStream,
+    ) -> (*mut c_void, BufferGuard<'a>);
+}
+
+impl<T> GpuBuffer<T> for CudaSlice<T> {
+    fn len(&self) -> usize {
+        CudaSlice::len(self)
+    }
+
+    fn device_ptr<'a>(
+        &'a self,
+        stream: &'a CudaStream,
+    ) -> (*const c_void, BufferGuard<'a>) {
+        let (ptr, guard) = DevicePtr::device_ptr(self, stream);
+        (ptr as *const c_void, BufferGuard(Some(Box::new(guard))))
+    }
+}
+
+impl<T> GpuBufferMut<T> for CudaSlice<T> {
+    fn device_ptr_mut<'a>(
+        &'a mut self,
+        stream: &'a CudaStream,
+    ) -> (*mut c_void, BufferGuard<'a>) {
+        let (ptr, guard) = DevicePtrMut::device_ptr_mut(self, stream);
+        (ptr as *mut c_void, BufferGuard(Some(Box::new(guard))))
+    }
+}
+
+/// Non-owning GPU buffer from a raw device pointer.
+///
+/// Does not free memory on drop. The caller is responsible for ensuring
+/// the pointer remains valid for the duration of use.
+pub struct BorrowedBuffer<T> {
+    ptr: u64,
+    len: usize,
+    marker: PhantomData<*const T>,
+}
+
+impl<T> BorrowedBuffer<T> {
+    /// Create a borrowed buffer from a raw CUDA device pointer.
+    ///
+    /// # Safety
+    ///
+    /// - `ptr` must be a valid CUDA device pointer to at least
+    ///   `len * size_of::<T>()` bytes.
+    /// - The memory must remain allocated and not concurrently modified
+    ///   for the lifetime of this `BorrowedBuffer`.
+    pub unsafe fn from_raw(ptr: u64, len: usize) -> Self {
+        Self {
+            ptr,
+            len,
+            marker: PhantomData,
+        }
+    }
+}
+
+impl<T> GpuBuffer<T> for BorrowedBuffer<T> {
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn device_ptr<'a>(
+        &'a self,
+        _stream: &'a CudaStream,
+    ) -> (*const c_void, BufferGuard<'a>) {
+        (self.ptr as *const c_void, BufferGuard(None))
+    }
+}
+
+impl<T> GpuBufferMut<T> for BorrowedBuffer<T> {
+    fn device_ptr_mut<'a>(
+        &'a mut self,
+        _stream: &'a CudaStream,
+    ) -> (*mut c_void, BufferGuard<'a>) {
+        (self.ptr as *mut c_void, BufferGuard(None))
+    }
+}
+
 fn to_result(status: sys::cudnnStatus_t) -> Result<(), CudnnError> {
     match status {
         sys::cudnnStatus_t::CUDNN_STATUS_SUCCESS => Ok(()),
@@ -549,62 +666,62 @@ impl<T: CudnnDataType> Drop for RNNDataDescriptor<T> {
 
 /// Device buffers for an RNN forward pass.
 pub struct RNNForwardParams<'a, T: CudnnDataType> {
-    pub dev_seq_lengths: &'a CudaSlice<i32>,
-    pub x: &'a CudaSlice<T>,
-    pub hx: &'a CudaSlice<T>,
-    pub cx: &'a CudaSlice<T>,
-    pub weight_space: &'a CudaSlice<u8>,
-    pub y: &'a mut CudaSlice<T>,
-    pub hy: &'a mut CudaSlice<T>,
-    pub cy: &'a mut CudaSlice<T>,
-    pub workspace: &'a mut CudaSlice<u8>,
-    pub reserve_space: &'a mut CudaSlice<u8>,
+    pub dev_seq_lengths: &'a dyn GpuBuffer<i32>,
+    pub x: &'a dyn GpuBuffer<T>,
+    pub hx: &'a dyn GpuBuffer<T>,
+    pub cx: &'a dyn GpuBuffer<T>,
+    pub weight_space: &'a dyn GpuBuffer<u8>,
+    pub y: &'a mut dyn GpuBufferMut<T>,
+    pub hy: &'a mut dyn GpuBufferMut<T>,
+    pub cy: &'a mut dyn GpuBufferMut<T>,
+    pub workspace: &'a mut dyn GpuBufferMut<u8>,
+    pub reserve_space: &'a mut dyn GpuBufferMut<u8>,
 }
 
 /// Device buffers for backward data pass.
 pub struct RNNBackwardDataParams<'a, T: CudnnDataType> {
-    pub dev_seq_lengths: &'a CudaSlice<i32>,
+    pub dev_seq_lengths: &'a dyn GpuBuffer<i32>,
     /// Forward output (read-only).
-    pub y: &'a CudaSlice<T>,
+    pub y: &'a dyn GpuBuffer<T>,
     /// Gradient of loss w.r.t. y.
-    pub dy: &'a CudaSlice<T>,
+    pub dy: &'a dyn GpuBuffer<T>,
     /// Initial hidden state (read-only).
-    pub hx: &'a CudaSlice<T>,
+    pub hx: &'a dyn GpuBuffer<T>,
     /// Gradient of loss w.r.t. final hidden state.
-    pub dhy: &'a CudaSlice<T>,
+    pub dhy: &'a dyn GpuBuffer<T>,
     /// Initial cell state (read-only).
-    pub cx: &'a CudaSlice<T>,
+    pub cx: &'a dyn GpuBuffer<T>,
     /// Gradient of loss w.r.t. final cell state.
-    pub dcy: &'a CudaSlice<T>,
+    pub dcy: &'a dyn GpuBuffer<T>,
     /// Weight buffer (read-only, same as forward).
-    pub weight_space: &'a CudaSlice<u8>,
+    pub weight_space: &'a dyn GpuBuffer<u8>,
     /// Gradient of loss w.r.t. input (output).
-    pub dx: &'a mut CudaSlice<T>,
+    pub dx: &'a mut dyn GpuBufferMut<T>,
     /// Gradient of loss w.r.t. initial hidden state (output).
-    pub dhx: &'a mut CudaSlice<T>,
+    pub dhx: &'a mut dyn GpuBufferMut<T>,
     /// Gradient of loss w.r.t. initial cell state (output).
-    pub dcx: &'a mut CudaSlice<T>,
+    pub dcx: &'a mut dyn GpuBufferMut<T>,
     /// Workspace from forward pass (mutated).
-    pub workspace: &'a mut CudaSlice<u8>,
+    pub workspace: &'a mut dyn GpuBufferMut<u8>,
     /// Reserve space from forward pass (mutated).
-    pub reserve_space: &'a mut CudaSlice<u8>,
+    pub reserve_space: &'a mut dyn GpuBufferMut<u8>,
 }
 
 /// Device buffers for backward weights pass.
 pub struct RNNBackwardWeightsParams<'a, T: CudnnDataType> {
-    pub dev_seq_lengths: &'a CudaSlice<i32>,
+    pub dev_seq_lengths: &'a dyn GpuBuffer<i32>,
     /// Forward input (read-only).
-    pub x: &'a CudaSlice<T>,
+    pub x: &'a dyn GpuBuffer<T>,
     /// Initial hidden state (read-only).
-    pub hx: &'a CudaSlice<T>,
+    pub hx: &'a dyn GpuBuffer<T>,
     /// Forward output (read-only).
-    pub y: &'a CudaSlice<T>,
+    pub y: &'a dyn GpuBuffer<T>,
     /// Weight gradient buffer (output).
-    pub dweight_space: &'a mut CudaSlice<u8>,
+    pub dweight_space: &'a mut dyn GpuBufferMut<u8>,
     /// Workspace from forward pass (mutated).
-    pub workspace: &'a mut CudaSlice<u8>,
+    pub workspace: &'a mut dyn GpuBufferMut<u8>,
     /// Reserve space from forward pass (mutated).
-    pub reserve_space: &'a mut CudaSlice<u8>,
+    pub reserve_space: &'a mut dyn GpuBufferMut<u8>,
 }
 
 /// Configuration for constructing an [`RNNRuntime`].
@@ -632,7 +749,7 @@ pub struct WeightParamOffset {
 
 /// Identifies a specific weight matrix or bias within `weight_space`.
 pub struct WeightParamQuery<'a> {
-    pub weight_space: &'a CudaSlice<u8>,
+    pub weight_space: &'a dyn GpuBuffer<u8>,
     /// 0 for input-to-hidden, 1 for hidden-to-hidden
     /// (single-layer unidirectional).
     pub pseudo_layer: i32,
@@ -729,7 +846,7 @@ impl<T: CudnnDataType> RNNRuntime<'_, T> {
                 self.config.rnn.desc,
                 query.pseudo_layer,
                 self.weight_space_size,
-                base_ptr as *const c_void,
+                base_ptr,
                 query.lin_layer_id,
                 mat_desc.desc,
                 &mut mat_ptr,
@@ -843,21 +960,21 @@ impl<T: CudnnDataType> RNNRuntime<'_, T> {
                 self.config.mode.to_sys(),
                 seq_ptr as *const i32,
                 self.config.x.desc,
-                x_ptr as *const c_void,
+                x_ptr,
                 self.config.y.desc,
-                y_ptr as *mut c_void,
+                y_ptr,
                 self.config.hx.desc,
-                hx_ptr as *const c_void,
-                hy_ptr as *mut c_void,
+                hx_ptr,
+                hy_ptr,
                 self.config.cx.desc,
-                cx_ptr as *const c_void,
-                cy_ptr as *mut c_void,
+                cx_ptr,
+                cy_ptr,
                 actual_weight_size,
-                w_ptr as *const c_void,
+                w_ptr,
                 actual_workspace_size,
-                ws_ptr as *mut c_void,
+                ws_ptr,
                 actual_reserve_size,
-                rs_ptr as *mut c_void,
+                rs_ptr,
             ))
         }
     }
@@ -971,24 +1088,24 @@ impl<T: CudnnDataType> RNNRuntime<'_, T> {
                 self.config.rnn.desc,
                 seq_ptr as *const i32,
                 self.config.y.desc,
-                y_ptr as *const c_void,
-                dy_ptr as *const c_void,
+                y_ptr,
+                dy_ptr,
                 self.config.x.desc,
-                dx_ptr as *mut c_void,
+                dx_ptr,
                 self.config.hx.desc,
-                hx_ptr as *const c_void,
-                dhy_ptr as *const c_void,
-                dhx_ptr as *mut c_void,
+                hx_ptr,
+                dhy_ptr,
+                dhx_ptr,
                 self.config.cx.desc,
-                cx_ptr as *const c_void,
-                dcy_ptr as *const c_void,
-                dcx_ptr as *mut c_void,
+                cx_ptr,
+                dcy_ptr,
+                dcx_ptr,
                 actual_weight_size,
-                w_ptr as *const c_void,
+                w_ptr,
                 actual_workspace_size,
-                ws_ptr as *mut c_void,
+                ws_ptr,
                 actual_reserve_size,
-                rs_ptr as *mut c_void,
+                rs_ptr,
             ))
         }
     }
@@ -1064,17 +1181,17 @@ impl<T: CudnnDataType> RNNRuntime<'_, T> {
                 sys::cudnnWgradMode_t::CUDNN_WGRAD_MODE_ADD,
                 seq_ptr as *const i32,
                 self.config.x.desc,
-                x_ptr as *const c_void,
+                x_ptr,
                 self.config.hx.desc,
-                hx_ptr as *const c_void,
+                hx_ptr,
                 self.config.y.desc,
-                y_ptr as *const c_void,
+                y_ptr,
                 actual_dweight_size,
-                dw_ptr as *mut c_void,
+                dw_ptr,
                 actual_workspace_size,
-                ws_ptr as *mut c_void,
+                ws_ptr,
                 actual_reserve_size,
-                rs_ptr as *mut c_void,
+                rs_ptr,
             ))
         }
     }
