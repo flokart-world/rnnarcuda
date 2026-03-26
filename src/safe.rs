@@ -351,6 +351,12 @@ impl Drop for CudnnHandle {
     }
 }
 
+// cuDNN handles are GPU resources tied to a CUDA context, not a CPU thread.
+// Send is safe because ownership transfer between threads does not affect
+// the GPU-side state. Concurrent access must be prevented by the caller
+// (e.g., via Mutex).
+unsafe impl Send for CudnnHandle {}
+
 /// Safe wrapper around `cudnnTensorDescriptor_t`.
 pub struct TensorDescriptor<T: CudnnDataType> {
     desc: sys::cudnnTensorDescriptor_t,
@@ -421,6 +427,8 @@ impl<T: CudnnDataType> Drop for TensorDescriptor<T> {
     }
 }
 
+unsafe impl<T: CudnnDataType> Send for TensorDescriptor<T> {}
+
 /// Manages a cuDNN dropout descriptor and its device state memory.
 pub struct DropoutDescriptor {
     desc: sys::cudnnDropoutDescriptor_t,
@@ -478,6 +486,8 @@ impl Drop for DropoutDescriptor {
         }
     }
 }
+
+unsafe impl Send for DropoutDescriptor {}
 
 bitflags::bitflags! {
     /// Auxiliary flags for [`RNNDescriptor`] configuration.
@@ -586,6 +596,8 @@ impl<T: CudnnDataType> Drop for RNNDescriptor<T> {
     }
 }
 
+unsafe impl<T: CudnnDataType> Send for RNNDescriptor<T> {}
+
 /// Configuration for creating an [`RNNDataDescriptor`].
 pub struct RNNDataConfig<'a> {
     pub layout: DataLayout,
@@ -663,6 +675,8 @@ impl<T: CudnnDataType> Drop for RNNDataDescriptor<T> {
         }
     }
 }
+
+unsafe impl<T: CudnnDataType> Send for RNNDataDescriptor<T> {}
 
 /// Device buffers for an RNN forward pass.
 pub struct RNNForwardParams<'a, T: CudnnDataType> {

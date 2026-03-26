@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.3.0
+
+### Features
+
+- All descriptor types (`CudnnHandle`, `TensorDescriptor`,
+  `DropoutDescriptor`, `RNNDescriptor`, `RNNDataDescriptor`) now
+  implement `Send`. This allows wrapping them in `Arc<Mutex<...>>`
+  for safe cross-thread ownership transfer. Concurrent access must
+  still be prevented by the caller (e.g., via `Mutex`).
+
 ## v0.2.0
 
 ### Breaking changes
