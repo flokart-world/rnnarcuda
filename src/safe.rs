@@ -547,11 +547,15 @@ impl<'a> From<LSTMConfig<'a>> for RNNConfig<'a> {
 /// Safe wrapper around `cudnnRNNDescriptor_t`.
 pub struct RNNDescriptor<T: CudnnDataType> {
     desc: sys::cudnnRNNDescriptor_t,
+    weight_space_size: usize,
     marker: PhantomData<T>,
 }
 
 impl<T: CudnnDataType> RNNDescriptor<T> {
     /// Create and configure an RNN descriptor.
+    ///
+    /// Queries `weight_space_size` from cuDNN at construction time
+    /// (depends only on topology, not on sequence length or batch size).
     pub fn new<'a>(
         config: impl Into<RNNConfig<'a>>,
     ) -> Result<Self, CudnnError> {
@@ -580,10 +584,62 @@ impl<T: CudnnDataType> RNNDescriptor<T> {
                 config.aux_flags.bits(),
             ))?;
         }
+
+        let mut ws_size = [0usize];
+        unsafe {
+            to_result(sys::cudnnGetRNNWeightSpaceSize(
+                config.cudnn.handle,
+                desc,
+                ws_size.as_mut_ptr(),
+            ))?;
+        }
+
         Ok(Self {
             desc,
+            weight_space_size: ws_size[0],
             marker: PhantomData,
         })
+    }
+
+    /// Packed weight buffer size in bytes.
+    pub fn weight_space_size(&self) -> usize {
+        self.weight_space_size
+    }
+
+    /// Query weight/bias byte offset within the packed weight_space.
+    pub fn weight_param_offset(
+        &self,
+        cudnn: &CudnnHandle,
+        query: WeightParamQuery<'_>,
+    ) -> Result<WeightParamOffset, CudnnError> {
+        let stream = &*cudnn.stream;
+        let mat_desc = TensorDescriptor::<T>::empty()?;
+        let bias_desc = TensorDescriptor::<T>::empty()?;
+
+        let (base_ptr, _base_guard) = query.weight_space.device_ptr(stream);
+        let mut mat_ptr: *mut c_void = std::ptr::null_mut();
+        let mut bias_ptr: *mut c_void = std::ptr::null_mut();
+
+        unsafe {
+            to_result(sys::cudnnGetRNNWeightParams(
+                cudnn.handle,
+                self.desc,
+                query.pseudo_layer,
+                self.weight_space_size,
+                base_ptr,
+                query.lin_layer_id,
+                mat_desc.desc,
+                &mut mat_ptr,
+                bias_desc.desc,
+                &mut bias_ptr,
+            ))?;
+        }
+
+        let matrix =
+            (!mat_ptr.is_null()).then(|| mat_ptr as usize - base_ptr as usize);
+        let bias = (!bias_ptr.is_null())
+            .then(|| bias_ptr as usize - base_ptr as usize);
+        Ok(WeightParamOffset { matrix, bias })
     }
 }
 
@@ -777,25 +833,15 @@ pub struct WeightParamQuery<'a> {
 /// the required buffer sizes.
 pub struct RNNRuntime<'a, T: CudnnDataType> {
     config: RNNRuntimeConfig<'a, T>,
-    weight_space_size: usize,
     workspace_size: usize,
     reserve_size: usize,
 }
 
 impl<T: CudnnDataType> RNNRuntime<'_, T> {
-    /// Create a runtime, querying cuDNN for buffer sizes.
+    /// Create a runtime, querying cuDNN for sequence-dependent buffer sizes.
     pub fn new(
         config: RNNRuntimeConfig<'_, T>,
     ) -> Result<RNNRuntime<'_, T>, CudnnError> {
-        let mut weight_space_size = [0usize];
-        unsafe {
-            to_result(sys::cudnnGetRNNWeightSpaceSize(
-                config.cudnn.handle,
-                config.rnn.desc,
-                weight_space_size.as_mut_ptr(),
-            ))?;
-        }
-
         let mut workspace_size = [0usize];
         let mut reserve_size = [0usize];
         unsafe {
@@ -811,15 +857,18 @@ impl<T: CudnnDataType> RNNRuntime<'_, T> {
 
         Ok(RNNRuntime {
             config,
-            weight_space_size: weight_space_size[0],
             workspace_size: workspace_size[0],
             reserve_size: reserve_size[0],
         })
     }
 
-    /// Required weight space buffer size in bytes.
+    /// Use [`RNNDescriptor::weight_space_size`] instead.
+    #[deprecated(
+        since = "0.4.0",
+        note = "use RNNDescriptor::weight_space_size"
+    )]
     pub fn weight_space_size(&self) -> usize {
-        self.weight_space_size
+        self.config.rnn.weight_space_size()
     }
 
     /// Required workspace buffer size in bytes.
@@ -837,43 +886,22 @@ impl<T: CudnnDataType> RNNRuntime<'_, T> {
     /// Get the byte offset of a weight matrix and bias within
     /// `weight_space`.
     ///
-    /// `query.pseudo_layer`: 0 for input-to-hidden,
-    /// 1 for hidden-to-hidden (single-layer unidirectional).
-    ///
-    /// `query.lin_layer_id`: gate index (LSTM: 0=input, 1=forget,
-    /// 2=cell, 3=output).
+    /// Use [`RNNDescriptor::weight_param_offset`] instead.
+    #[deprecated(
+        since = "0.4.0",
+        note = "use RNNDescriptor::weight_param_offset"
+    )]
     pub fn get_weight_offset(
         &self,
         query: WeightParamQuery<'_>,
     ) -> Result<WeightParamOffset, CudnnError> {
-        let stream = &*self.config.cudnn.stream;
-        let mat_desc = TensorDescriptor::<T>::empty()?;
-        let bias_desc = TensorDescriptor::<T>::empty()?;
+        self.config
+            .rnn
+            .weight_param_offset(self.config.cudnn, query)
+    }
 
-        let (base_ptr, _base_guard) = query.weight_space.device_ptr(stream);
-        let mut mat_ptr: *mut c_void = std::ptr::null_mut();
-        let mut bias_ptr: *mut c_void = std::ptr::null_mut();
-
-        unsafe {
-            to_result(sys::cudnnGetRNNWeightParams(
-                self.config.cudnn.handle,
-                self.config.rnn.desc,
-                query.pseudo_layer,
-                self.weight_space_size,
-                base_ptr,
-                query.lin_layer_id,
-                mat_desc.desc,
-                &mut mat_ptr,
-                bias_desc.desc,
-                &mut bias_ptr,
-            ))?;
-        }
-
-        let matrix =
-            (!mat_ptr.is_null()).then(|| mat_ptr as usize - base_ptr as usize);
-        let bias = (!bias_ptr.is_null())
-            .then(|| bias_ptr as usize - base_ptr as usize);
-        Ok(WeightParamOffset { matrix, bias })
+    fn query_weight_space_size(&self) -> usize {
+        self.config.rnn.weight_space_size()
     }
 
     /// Execute the RNN forward pass.
@@ -930,10 +958,10 @@ impl<T: CudnnDataType> RNNRuntime<'_, T> {
             self.config.cy.buffer_size,
         );
         assert!(
-            params.weight_space.len() >= self.weight_space_size,
+            params.weight_space.len() >= self.query_weight_space_size(),
             "weight_space too small: {} < {} bytes",
             params.weight_space.len(),
-            self.weight_space_size,
+            self.query_weight_space_size(),
         );
         assert!(
             params.workspace.len() >= self.workspace_size,
@@ -1057,10 +1085,10 @@ impl<T: CudnnDataType> RNNRuntime<'_, T> {
             self.config.cx.buffer_size,
         );
         assert!(
-            params.weight_space.len() >= self.weight_space_size,
+            params.weight_space.len() >= self.query_weight_space_size(),
             "weight_space too small: {} < {} bytes",
             params.weight_space.len(),
-            self.weight_space_size,
+            self.query_weight_space_size(),
         );
         assert!(
             params.workspace.len() >= self.workspace_size,
@@ -1155,10 +1183,10 @@ impl<T: CudnnDataType> RNNRuntime<'_, T> {
             self.config.y.buffer_size,
         );
         assert!(
-            params.dweight_space.len() >= self.weight_space_size,
+            params.dweight_space.len() >= self.query_weight_space_size(),
             "dweight_space too small: {} < {} bytes",
             params.dweight_space.len(),
-            self.weight_space_size,
+            self.query_weight_space_size(),
         );
         assert!(
             params.workspace.len() >= self.workspace_size,

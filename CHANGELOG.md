@@ -1,5 +1,24 @@
 # Changelog
 
+## v0.4.0
+
+### Features
+
+- `RNNDescriptor::weight_space_size()` returns packed weight buffer
+  size directly — no `RNNRuntime` or data descriptors needed.
+- `RNNDescriptor::weight_param_offset()` queries gate weight/bias
+  byte offsets within the packed buffer.
+
+### Deprecations
+
+- `RNNRuntime::weight_space_size()` — use `RNNDescriptor::weight_space_size()`
+- `RNNRuntime::get_weight_offset()` — use `RNNDescriptor::weight_param_offset()`
+
+Weight queries depend only on RNN topology (input_size, hidden_size,
+num_layers, direction), not on sequence length or batch size. Moving
+them to `RNNDescriptor` eliminates the need to construct data
+descriptors for weight introspection.
+
 ## v0.3.0
 
 ### Features

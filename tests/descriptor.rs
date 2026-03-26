@@ -100,7 +100,7 @@ fn runtime_queries_nonzero_buffer_sizes() {
     })
     .unwrap();
 
-    assert!(runtime.weight_space_size() > 0);
+    assert!(rnn.weight_space_size() > 0);
     assert!(runtime.workspace_size() > 0);
     assert!(runtime.reserve_size() > 0);
 }
@@ -175,8 +175,8 @@ fn forward_and_backward_launch_succeeds() {
     let x_buf: CudaSlice<f32> = stream.alloc_zeros(x_elems).unwrap();
     let hx_buf: CudaSlice<f32> = stream.alloc_zeros(h_elems).unwrap();
     let cx_buf: CudaSlice<f32> = stream.alloc_zeros(h_elems).unwrap();
-    let w_buf: CudaSlice<u8> =
-        stream.alloc_zeros(runtime.weight_space_size()).unwrap();
+    let ws_size = rnn.weight_space_size();
+    let w_buf: CudaSlice<u8> = stream.alloc_zeros(ws_size).unwrap();
 
     let mut y_buf: CudaSlice<f32> = stream.alloc_zeros(y_elems).unwrap();
     let mut hy_buf: CudaSlice<f32> = stream.alloc_zeros(h_elems).unwrap();
@@ -231,8 +231,7 @@ fn forward_and_backward_launch_succeeds() {
         .unwrap();
 
     // -- backward weights --
-    let mut dw_buf: CudaSlice<u8> =
-        stream.alloc_zeros(runtime.weight_space_size()).unwrap();
+    let mut dw_buf: CudaSlice<u8> = stream.alloc_zeros(ws_size).unwrap();
 
     runtime
         .launch_backward_weights(RNNBackwardWeightsParams {
@@ -312,20 +311,23 @@ fn forward_produces_known_output_for_known_weights() {
     // Set all weight matrices to 0.1, all biases to 0.0
     let weight_val: f32 = 0.1;
     let weight_bytes = weight_val.to_ne_bytes();
-    let mut w_buf: CudaSlice<u8> =
-        stream.alloc_zeros(runtime.weight_space_size()).unwrap();
+    let ws_size = rnn.weight_space_size();
+    let mut w_buf: CudaSlice<u8> = stream.alloc_zeros(ws_size).unwrap();
 
     // LSTM has 8 linLayerIDs (4 gates × {input, hidden})
     // pseudoLayer 0 = input weights, pseudoLayer 1 = recurrent weights
     // But cuDNN v8 API uses pseudoLayer=0 for all in single-layer
     // and linLayerID 0..7 for the 8 weight matrices
     for lin_id in 0..8 {
-        let offsets = runtime
-            .get_weight_offset(WeightParamQuery {
-                weight_space: &w_buf,
-                pseudo_layer: 0,
-                lin_layer_id: lin_id,
-            })
+        let offsets = rnn
+            .weight_param_offset(
+                &cudnn,
+                WeightParamQuery {
+                    weight_space: &w_buf,
+                    pseudo_layer: 0,
+                    lin_layer_id: lin_id,
+                },
+            )
             .unwrap();
         if let Some(offset) = offsets.matrix {
             let mut view = w_buf.slice_mut(offset..offset + 4);
@@ -459,15 +461,18 @@ fn backward_produces_known_gradients_for_known_weights() {
     // Set all weight matrices to 0.1, biases to 0.0
     let weight_val: f32 = 0.1;
     let weight_bytes = weight_val.to_ne_bytes();
-    let mut w_buf: CudaSlice<u8> =
-        stream.alloc_zeros(runtime.weight_space_size()).unwrap();
+    let ws_size = rnn.weight_space_size();
+    let mut w_buf: CudaSlice<u8> = stream.alloc_zeros(ws_size).unwrap();
     for lin_id in 0..8 {
-        let offsets = runtime
-            .get_weight_offset(WeightParamQuery {
-                weight_space: &w_buf,
-                pseudo_layer: 0,
-                lin_layer_id: lin_id,
-            })
+        let offsets = rnn
+            .weight_param_offset(
+                &cudnn,
+                WeightParamQuery {
+                    weight_space: &w_buf,
+                    pseudo_layer: 0,
+                    lin_layer_id: lin_id,
+                },
+            )
             .unwrap();
         if let Some(offset) = offsets.matrix {
             let mut view = w_buf.slice_mut(offset..offset + 4);
@@ -562,8 +567,7 @@ fn backward_produces_known_gradients_for_known_weights() {
     );
 
     // Backward weights
-    let mut dw_buf: CudaSlice<u8> =
-        stream.alloc_zeros(runtime.weight_space_size()).unwrap();
+    let mut dw_buf: CudaSlice<u8> = stream.alloc_zeros(ws_size).unwrap();
     runtime
         .launch_backward_weights(RNNBackwardWeightsParams {
             dev_seq_lengths: &dev_seq_lengths,
@@ -577,12 +581,15 @@ fn backward_produces_known_gradients_for_known_weights() {
         .unwrap();
 
     // dW_ii = di_raw * x = di_raw (x=1.0)
-    let offsets = runtime
-        .get_weight_offset(WeightParamQuery {
-            weight_space: &dw_buf,
-            pseudo_layer: 0,
-            lin_layer_id: 0,
-        })
+    let offsets = rnn
+        .weight_param_offset(
+            &cudnn,
+            WeightParamQuery {
+                weight_space: &dw_buf,
+                pseudo_layer: 0,
+                lin_layer_id: 0,
+            },
+        )
         .unwrap();
     let dw_offset = offsets.matrix.expect("input gate weight exists");
     let dw_view = dw_buf.slice(dw_offset..dw_offset + 4);
