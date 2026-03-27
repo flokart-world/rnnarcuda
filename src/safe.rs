@@ -332,13 +332,18 @@ impl CudnnHandle {
         let mut raw_handle = MaybeUninit::uninit();
         unsafe {
             to_result(sys::cudnnCreate(raw_handle.as_mut_ptr()))?;
-            let handle = raw_handle.assume_init();
-            to_result(sys::cudnnSetStream(
-                handle,
-                stream.cu_stream() as *mut _,
-            ))?;
-            Ok(Self { handle, stream })
         }
+        let this = Self {
+            handle: unsafe { raw_handle.assume_init() },
+            stream,
+        };
+        unsafe {
+            to_result(sys::cudnnSetStream(
+                this.handle,
+                this.stream.cu_stream() as *mut _,
+            ))?;
+        }
+        Ok(this)
     }
 }
 
@@ -376,22 +381,24 @@ impl<T: CudnnDataType> TensorDescriptor<T> {
             to_result(sys::cudnnCreateTensorDescriptor(
                 raw_desc.as_mut_ptr(),
             ))?;
-            let desc = raw_desc.assume_init();
+        }
+        let element_count =
+            dims[0] as usize * dims[1] as usize * dims[2] as usize;
+        let this = Self {
+            desc: unsafe { raw_desc.assume_init() },
+            buffer_size: element_count * size_of::<T>(),
+            marker: PhantomData,
+        };
+        unsafe {
             to_result(sys::cudnnSetTensorNdDescriptor(
-                desc,
+                this.desc,
                 T::SYS_DATA_TYPE,
                 3,
                 dims.as_ptr(),
                 strides.as_ptr(),
             ))?;
-            let element_count =
-                dims[0] as usize * dims[1] as usize * dims[2] as usize;
-            Ok(Self {
-                desc,
-                buffer_size: element_count * size_of::<T>(),
-                marker: PhantomData,
-            })
         }
+        Ok(this)
     }
 
     /// Create an uninitialized descriptor for use as an output
@@ -431,21 +438,15 @@ unsafe impl<T: CudnnDataType> Send for TensorDescriptor<T> {}
 
 /// Manages a cuDNN dropout descriptor and its device state memory.
 pub struct DropoutDescriptor {
+    // Drop order: desc first (releases cuDNN reference), then GPU memory.
     desc: sys::cudnnDropoutDescriptor_t,
+    _states: CudaSlice<u8>,
 }
 
 impl DropoutDescriptor {
     /// Create a disabled dropout descriptor (dropout rate = 0).
     /// Still required by `cudnnSetRNNDescriptor_v8`.
     pub fn disabled(cudnn: &CudnnHandle) -> Result<Self, CudnnError> {
-        let mut raw_desc = MaybeUninit::uninit();
-        unsafe {
-            to_result(sys::cudnnCreateDropoutDescriptor(
-                raw_desc.as_mut_ptr(),
-            ))?;
-        }
-        let desc = unsafe { raw_desc.assume_init() };
-
         let mut state_size_out = [0usize];
         unsafe {
             to_result(sys::cudnnDropoutGetStatesSize(
@@ -455,24 +456,39 @@ impl DropoutDescriptor {
         }
         let state_size = state_size_out[0];
 
-        let states_buffer: cudarc::driver::CudaSlice<u8> =
+        let states_buffer: CudaSlice<u8> =
             cudnn.stream.alloc_zeros(state_size).map_err(|_| {
                 CudnnError(sys::cudnnStatus_t::CUDNN_STATUS_ALLOC_FAILED)
             })?;
-        let states_ptr = states_buffer.leak();
 
+        let mut raw_desc = MaybeUninit::uninit();
         unsafe {
-            to_result(sys::cudnnSetDropoutDescriptor(
-                desc,
-                cudnn.handle,
-                0.0,
-                states_ptr as *mut std::ffi::c_void,
-                state_size,
-                0,
+            to_result(sys::cudnnCreateDropoutDescriptor(
+                raw_desc.as_mut_ptr(),
             ))?;
         }
 
-        Ok(Self { desc })
+        let mut this = Self {
+            desc: unsafe { raw_desc.assume_init() },
+            _states: states_buffer,
+        };
+
+        {
+            let (states_ptr, _guard) =
+                DevicePtrMut::device_ptr_mut(&mut this._states, &cudnn.stream);
+            unsafe {
+                to_result(sys::cudnnSetDropoutDescriptor(
+                    this.desc,
+                    cudnn.handle,
+                    0.0,
+                    states_ptr as *mut c_void,
+                    state_size,
+                    0,
+                ))?;
+            }
+        }
+
+        Ok(this)
     }
 }
 
@@ -564,10 +580,14 @@ impl<T: CudnnDataType> RNNDescriptor<T> {
         unsafe {
             to_result(sys::cudnnCreateRNNDescriptor(raw_desc.as_mut_ptr()))?;
         }
-        let desc = unsafe { raw_desc.assume_init() };
+        let mut this = Self {
+            desc: unsafe { raw_desc.assume_init() },
+            weight_space_size: 0,
+            marker: PhantomData,
+        };
         unsafe {
             to_result(sys::cudnnSetRNNDescriptor_v8(
-                desc,
+                this.desc,
                 config.algo.to_sys(),
                 config.cell_mode.to_sys(),
                 config.bias_mode.to_sys(),
@@ -589,16 +609,13 @@ impl<T: CudnnDataType> RNNDescriptor<T> {
         unsafe {
             to_result(sys::cudnnGetRNNWeightSpaceSize(
                 config.cudnn.handle,
-                desc,
+                this.desc,
                 ws_size.as_mut_ptr(),
             ))?;
         }
+        this.weight_space_size = ws_size[0];
 
-        Ok(Self {
-            desc,
-            weight_space_size: ws_size[0],
-            marker: PhantomData,
-        })
+        Ok(this)
     }
 
     /// Packed weight buffer size in bytes.
@@ -688,10 +705,18 @@ impl<T: CudnnDataType> RNNDataDescriptor<T> {
                 raw_desc.as_mut_ptr(),
             ))?;
         }
-        let desc = unsafe { raw_desc.assume_init() };
+        let element_count = config.max_seq_length as usize
+            * config.batch_size as usize
+            * config.vector_size as usize;
+        let this = Self {
+            desc: unsafe { raw_desc.assume_init() },
+            batch_size: config.batch_size,
+            buffer_size: element_count * size_of::<T>(),
+            marker: PhantomData,
+        };
         unsafe {
             to_result(sys::cudnnSetRNNDataDescriptor(
-                desc,
+                this.desc,
                 T::SYS_DATA_TYPE,
                 config.layout.to_sys(),
                 config.max_seq_length,
@@ -701,15 +726,7 @@ impl<T: CudnnDataType> RNNDataDescriptor<T> {
                 std::ptr::null_mut(),
             ))?;
         }
-        let element_count = config.max_seq_length as usize
-            * config.batch_size as usize
-            * config.vector_size as usize;
-        Ok(Self {
-            desc,
-            batch_size: config.batch_size,
-            buffer_size: element_count * size_of::<T>(),
-            marker: PhantomData,
-        })
+        Ok(this)
     }
 
     /// Number of sequences in the batch.

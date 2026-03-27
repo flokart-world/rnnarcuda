@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.4.1
+
+### Bug fixes
+
+- Descriptor constructors no longer leak C API resources when a
+  subsequent configuration or query call fails mid-construction.
+- `DropoutDescriptor` now owns its GPU state memory instead of leaking
+  it via a raw pointer — memory is freed when the descriptor is dropped.
+
 ## v0.4.0
 
 ### Features
